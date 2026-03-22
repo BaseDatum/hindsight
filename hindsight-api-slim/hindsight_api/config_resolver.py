@@ -10,7 +10,7 @@ multiple API servers.
 
 import json
 import logging
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from typing import Any
 
 import asyncpg
@@ -67,13 +67,18 @@ class ConfigResolver:
             try:
                 tenant_overrides = await self.tenant_extension.get_tenant_config(context)
                 if tenant_overrides:
-                    # Normalize keys and filter to configurable fields only
+                    # Normalize keys and filter to known fields only.
+                    # Tenant extensions are trusted server-side code, so they may
+                    # override ANY known config field including LLM credentials
+                    # (api keys, provider, model, base URL). This enables
+                    # per-tenant LLM routing for cost attribution.
+                    # Bank config (user-facing API) remains restricted to
+                    # _CONFIGURABLE_FIELDS — see get_bank_config() and update_bank_config().
                     normalized_tenant = normalize_config_dict(tenant_overrides)
-                    configurable_tenant = {k: v for k, v in normalized_tenant.items() if k in self._configurable_fields}
-                    config_dict.update(configurable_tenant)
-                    logger.debug(
-                        f"Applied tenant config overrides for bank {bank_id}: {list(configurable_tenant.keys())}"
-                    )
+                    all_known_fields = {f.name for f in fields(HindsightConfig)}
+                    valid_tenant = {k: v for k, v in normalized_tenant.items() if k in all_known_fields}
+                    config_dict.update(valid_tenant)
+                    logger.debug(f"Applied tenant config overrides for bank {bank_id}: {list(valid_tenant.keys())}")
             except Exception as e:
                 logger.warning(f"Failed to load tenant config for bank {bank_id}: {e}")
 

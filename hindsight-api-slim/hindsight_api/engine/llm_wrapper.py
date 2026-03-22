@@ -647,22 +647,81 @@ class LLMProvider:
         # SDK will automatically check for authentication when first used
         # No need to verify here - let it fail gracefully on first call with helpful error
 
-    def with_config(self, config: Any) -> "ConfiguredLLMProvider":
+    def with_config(self, config: Any, scope: str = "default") -> "ConfiguredLLMProvider":
         """
         Return a configured wrapper for a specific bank operation.
 
-        The wrapper applies per-bank overrides (e.g. Gemini safety settings)
-        to every ``call()`` / ``call_with_tools()`` invocation without
-        changing the underlying provider or its long-lived client connection.
+        The wrapper applies per-bank overrides to every ``call()`` /
+        ``call_with_tools()`` invocation.  When the resolved config contains
+        LLM credentials that differ from this provider's (e.g. a tenant
+        extension returned a per-tenant API key), an ephemeral provider is
+        created for the duration of the operation.  Otherwise, the existing
+        long-lived provider is reused with only Gemini safety settings
+        applied via ContextVar.
 
         Args:
             config: Resolved ``HindsightConfig`` for the current bank/request.
+            scope: Operation scope — ``"retain"``, ``"reflect"``,
+                   ``"consolidation"``, or ``"default"``.  Used to extract
+                   the correct per-operation LLM fields from the config.
 
         Returns:
-            A ``ConfiguredLLMProvider`` that delegates to this provider with
-            the supplied config applied.
+            A ``ConfiguredLLMProvider`` that delegates to the appropriate
+            provider with the supplied config applied.
         """
+        # Extract effective LLM credentials from resolved config for the given scope.
+        # Per-operation fields (e.g. retain_llm_provider) take precedence over
+        # global fields (llm_provider), mirroring MemoryEngine.__init__ logic.
+        effective_provider = self._resolve_config_field(config, scope, "llm_provider")
+        effective_api_key = self._resolve_config_field(config, scope, "llm_api_key")
+        effective_model = self._resolve_config_field(config, scope, "llm_model")
+        effective_base_url = self._resolve_config_field(config, scope, "llm_base_url")
+
+        # Determine if we need a new ephemeral provider.
+        # Only compare when the resolved value is an actual string (not a mock or unset).
+        def _differs(resolved: str | None, current: str | None) -> bool:
+            return isinstance(resolved, str) and bool(resolved) and resolved != (current or "")
+
+        credentials_changed = (
+            _differs(effective_provider, self.provider)
+            or _differs(effective_api_key, self.api_key)
+            or _differs(effective_model, self.model)
+            or _differs(effective_base_url, self.base_url)
+        )
+
+        if credentials_changed:
+            # Create an ephemeral provider with the resolved credentials.
+            # Fall back to this provider's values for any field not overridden.
+            ephemeral = LLMProvider(
+                provider=effective_provider or self.provider,
+                api_key=effective_api_key or self.api_key,
+                base_url=effective_base_url or self.base_url,
+                model=effective_model or self.model,
+                reasoning_effort=self.reasoning_effort,
+                groq_service_tier=self.groq_service_tier,
+                openai_service_tier=self.openai_service_tier,
+                gemini_safety_settings=config.llm_gemini_safety_settings,
+            )
+            return ConfiguredLLMProvider(ephemeral, config.llm_gemini_safety_settings)
+
         return ConfiguredLLMProvider(self, config.llm_gemini_safety_settings)
+
+    @staticmethod
+    def _resolve_config_field(config: Any, scope: str, field: str) -> str | None:
+        """
+        Extract an effective config value for a scoped operation.
+
+        For scope ``"retain"`` and field ``"llm_provider"``, this returns
+        ``config.retain_llm_provider`` if set, otherwise ``config.llm_provider``.
+        For scope ``"default"`` it returns ``config.llm_provider`` directly.
+
+        Returns None if both the scoped and global fields are None/unset.
+        """
+        if scope != "default":
+            scoped_value = getattr(config, f"{scope}_{field}", None)
+            if scoped_value:
+                return scoped_value
+        return getattr(config, field, None)
 
     async def cleanup(self) -> None:
         """Clean up resources."""
@@ -729,11 +788,17 @@ class ConfiguredLLMProvider:
     """
     Thin wrapper around LLMProvider that applies bank-specific config to every call.
 
-    Obtained via ``LLMProvider.with_config(resolved_config)``.  The wrapper
-    sets any provider-specific overrides (currently Gemini safety settings)
-    immediately before each call using a ContextVar token, then resets it
-    afterwards — so nesting is safe and the configuration cannot leak across
-    operations.
+    Obtained via ``LLMProvider.with_config(resolved_config, scope=...)``.
+
+    When the resolved config contains LLM credentials that differ from the
+    base provider (e.g. a tenant extension returned a per-tenant API key),
+    ``with_config`` creates an ephemeral ``LLMProvider`` and wraps *that*
+    instead of the long-lived shared provider.  This enables per-tenant LLM
+    routing for cost attribution in multi-tenant deployments.
+
+    The wrapper also sets Gemini safety settings via a ContextVar token
+    immediately before each call and resets it afterwards — so nesting is
+    safe and the configuration cannot leak across operations.
 
     All attribute access falls through to the underlying provider so callers
     that read ``llm.provider``, ``llm.model``, etc. continue to work without

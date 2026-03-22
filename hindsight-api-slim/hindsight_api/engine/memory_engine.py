@@ -2260,7 +2260,7 @@ class MemoryEngine(MemoryEngineInterface):
                 return await orchestrator.retain_batch(
                     pool=pool,
                     embeddings_model=self.embeddings,
-                    llm_config=self._retain_llm_config.with_config(resolved_config),
+                    llm_config=self._retain_llm_config.with_config(resolved_config, scope="retain"),
                     entity_resolver=self.entity_resolver,
                     format_date_fn=self._format_readable_date,
                     bank_id=bank_id,
@@ -5317,7 +5317,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             agent_result = await run_reflect_agent(
-                llm_config=self._reflect_llm_config.with_config(resolved_reflect_config),
+                llm_config=self._reflect_llm_config.with_config(resolved_reflect_config, scope="reflect"),
                 bank_id=bank_id,
                 query=query,
                 bank_profile=profile,
